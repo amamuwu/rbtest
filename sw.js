@@ -1,43 +1,64 @@
 // iPad などでホーム画面から開いたとき、ネットが無くても起動できるようにする。
-// 画面の本体（HTML）はネットを先に見て、つながらなければ前回の物を出す。
-// それ以外（JS・CSS・アイコン）は一度読んだ物を使い、裏で新しい物に入れ替える。
-const CACHE = "refboard-v1";
+// 入れたときに、画面に要るファイル（HTML・JS・CSS・WebAssembly・アイコン）を全部まとめてしまっておく。
+// 全部そろわなければ入れ替えない（そろっている前の版をそのまま使う）。
+// 画面の本体（HTML）はネットを先に見て、3 秒で返事がなければしまってある物を出す。それ以外はしまってある物を先に使う。
+const BUILD = "7ef172202df3";                 // 作るときに書き換わる（vite.config.js）
+const FILES = ["./assets/core-BUhCcD2K.js","./assets/dist-js-BFlLM7fI.js","./assets/dist-js-Cl2Z1Yo3.js","./assets/event-Cs6lN1fb.js","./assets/index-C7sWQNxu.css","./assets/index-Dc5fL3fJ.js","./assets/shrink-worker-BEELHptc.js","./assets/webp_enc-2l0OY9rs.js","./assets/webp_enc-BpZvKflB.wasm","./assets/webp_enc_simd-CFvKQ_80.wasm","./assets/webp_enc_simd-wLRrhhLU.js","./assets/webview-C1raKcl9.js","./assets/window-D189H8EB.js","./icons/favicon-32.png","./icons/icon-180.png","./icons/icon-192.png","./icons/icon-512.png","./icons/maskable-512.png","./index.html","./manifest.webmanifest"];                    // 作るときに書き換わる（できあがったファイルの一覧）
+const CACHE = "refboard-" + BUILD;
 const SHELL = ["./", "./index.html", "./manifest.webmanifest", "./icons/icon-180.png", "./icons/icon-192.png"];
 
 self.addEventListener("install", e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {}));
-  self.skipWaiting();
+  e.waitUntil((async () => {
+    const c = await caches.open(CACHE);
+    const list = [...new Set([...SHELL, ...FILES])];
+    await c.addAll(list.map(u => new Request(u, { cache:"reload" })));
+    await self.skipWaiting();
+  })());
 });
 
 self.addEventListener("activate", e => {
   e.waitUntil((async () => {
-    for (const k of await caches.keys()) if (k !== CACHE) await caches.delete(k);
+    // 一つ前の版だけ残す（開いたままの古い画面が、あとから読むファイルに困らないように）
+    const mine = (await caches.keys()).filter(k => k.startsWith("refboard-"));
+    const keep = new Set([CACHE, ...mine.filter(k => k !== CACHE).slice(-1)]);
+    for (const k of mine) if (!keep.has(k)) await caches.delete(k);
     await self.clients.claim();
   })());
 });
+
+async function stored() {
+  const c = await caches.open(CACHE);
+  return (await c.match("./index.html")) || (await c.match("./")) || (await caches.match("./index.html")) || null;
+}
+
+async function page(req) {
+  // 本体は版の合ったしまってある物を出す（ネットから来た HTML はしまわない。中の JS がまだ無いことがあるため）
+  const net = fetch(req);
+  const late = new Promise(r => setTimeout(r, 3000, null));
+  try {
+    const first = await Promise.race([net, late]);
+    if (first) return first;
+    return (await stored()) || (await net);
+  } catch (err) {
+    return (await stored()) || Response.error();
+  }
+}
 
 self.addEventListener("fetch", e => {
   const req = e.request;
   if (req.method !== "GET") return;
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;       // Dropbox などはそのまま通す
-  if (req.mode === "navigate") {
-    e.respondWith((async () => {
-      try {
-        const res = await fetch(req);
-        const c = await caches.open(CACHE);
-        c.put("./index.html", res.clone());
-        return res;
-      } catch (err) {
-        return (await caches.match("./index.html")) || (await caches.match("./")) || Response.error();
-      }
-    })());
-    return;
-  }
+  if (req.mode === "navigate") { e.respondWith(page(req)); return; }
   e.respondWith((async () => {
-    const c = await caches.open(CACHE);
-    const hit = await c.match(req);
-    const net = fetch(req).then(res => { if (res.ok) c.put(req, res.clone()); return res; }).catch(() => null);
-    return hit || (await net) || Response.error();
+    const hit = await caches.match(req);
+    if (hit) return hit;
+    try {
+      const res = await fetch(req);
+      if (res.ok && res.type === "basic") (await caches.open(CACHE)).put(req, res.clone());
+      return res;
+    } catch (err) {
+      return Response.error();
+    }
   })());
 });
